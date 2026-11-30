@@ -8,8 +8,8 @@ import {
   Octicons
 } from "@expo/vector-icons";
 import {
-  createAudioPlayer,
   setAudioModeAsync,
+  useAudioPlayer,
   type AudioPlayer,
 } from "expo-audio";
 import { useRouter } from "expo-router";
@@ -36,13 +36,19 @@ import {
 import Animated, {
   cancelAnimation,
   Easing,
+  FadeInRight,
+  FadeOutRight,
+  LinearTransition,
+  type SharedValue,
   useAnimatedProps,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
 } from "react-native-reanimated";
-import Svg, { Circle } from "react-native-svg";
+import Svg, { G, Path } from "react-native-svg";
 
+import { MatchPointsModal } from "@/components/MatchPointsModal";
+import { ScoresPanel } from "@/components/ScoresPanel";
 import {
   INITIAL_TURN,
   type Turn,
@@ -60,12 +66,214 @@ const DURATION_MS = 400;
 const DOUBLE_TAP_MS = 350;
 const REWIND_MS = 500;
 const PRIMARY_TIMER_SECONDS = 30;
+// Telas a partir desse lado menor mostram a pontuação ao lado dos timers
+const TABLET_MIN_SIDE = 600;
+// Espera antes de mostrar o painel, para não piscar na troca do timer de
+// preparação para o de 30s
+const SCORES_PANEL_DELAY_MS = 350;
 
 type TimerSize = "large" | "small";
 type TimerSeconds = number;
 type TimerId = "primary" | "secondary";
 
-const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+// Blocos ao redor do timer: poucos o bastante para manter o círculo legível
+const SEGMENT_COUNT = 15;
+const SEGMENT_GAP_DEG = 8;
+// Fração do período de cada bloco que a gota leva para atravessar o espaço
+const SEGMENT_DROP = 0.3;
+// Ondulação da borda do líquido: oscilações por bloco e amplitude (fração da largura do anel)
+const SEGMENT_WAVES = 4;
+const SEGMENT_WAVE_AMPLITUDE = 0.18;
+
+const AnimatedPath = Animated.createAnimatedComponent(Path);
+
+interface SegmentGeometry {
+  center: number;
+  innerRadius: number;
+  outerRadius: number;
+  midRadius: number;
+  cornerRadius: number;
+  step: number;
+  inset: number;
+  gap: number;
+}
+
+const clamp01 = (v: number) => {
+  "worklet";
+  return Math.min(Math.max(v, 0), 1);
+};
+
+// Setor de anel (trapézio curvo); o stroke com junção arredondada arredonda os cantos
+function segmentPath(
+  center: number,
+  innerRadius: number,
+  outerRadius: number,
+  startDeg: number,
+  endDeg: number,
+): string {
+  "worklet";
+  const point = (r: number, deg: number) => {
+    const rad = ((deg - 90) * Math.PI) / 180;
+    return `${center + r * Math.cos(rad)} ${center + r * Math.sin(rad)}`;
+  };
+  return [
+    `M ${point(outerRadius, startDeg)}`,
+    `A ${outerRadius} ${outerRadius} 0 0 1 ${point(outerRadius, endDeg)}`,
+    `L ${point(innerRadius, endDeg)}`,
+    `A ${innerRadius} ${innerRadius} 0 0 0 ${point(innerRadius, startDeg)}`,
+    "Z",
+  ].join(" ");
+}
+
+// Setor preenchido com a borda de avanço ondulada (curva em S que oscila)
+function fillPath(
+  center: number,
+  innerRadius: number,
+  outerRadius: number,
+  startDeg: number,
+  endDeg: number,
+  wave: number,
+  phase: number,
+): string {
+  "worklet";
+  const rad = ((endDeg - 90) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const point = (r: number, deg: number) => {
+    const a = ((deg - 90) * Math.PI) / 180;
+    return `${center + r * Math.cos(a)} ${center + r * Math.sin(a)}`;
+  };
+  // Ponto na borda de avanço, a uma distância r do centro, deslocado na tangente
+  const edge = (r: number, offset: number) =>
+    `${center + r * cos - offset * sin} ${center + r * sin + offset * cos}`;
+  const thickness = outerRadius - innerRadius;
+  const c1 = wave * Math.sin(phase);
+  const c2 = wave * Math.sin(phase + Math.PI * 0.8);
+  return [
+    `M ${point(outerRadius, startDeg)}`,
+    `A ${outerRadius} ${outerRadius} 0 0 1 ${point(outerRadius, endDeg)}`,
+    `C ${edge(outerRadius - thickness / 3, c1)} ${edge(innerRadius + thickness / 3, c2)} ${point(innerRadius, endDeg)}`,
+    `A ${innerRadius} ${innerRadius} 0 0 0 ${point(innerRadius, startDeg)}`,
+    "Z",
+  ].join(" ");
+}
+
+// Gota no espaço entre dois blocos, em coordenadas locais: x tangente
+// (negativo = bloco anterior), y radial. s vai de 0 a 1: a gota escorre até
+// tocar o próximo bloco (s = 0.5) e depois o pescoço afina até se soltar.
+function dropPath(s: number, halfGap: number, halfHeight: number): string {
+  "worklet";
+  const x0 = -halfGap;
+  const x1 = halfGap;
+  if (s < 0.5) {
+    const t = s / 0.5;
+    const a = halfHeight * 0.55;
+    const tip = x0 + (x1 - x0) * t * t * (3 - 2 * t);
+    const mid = (x0 + tip) / 2;
+    return [
+      `M ${x0} ${-a}`,
+      `C ${mid} ${-a * 0.5} ${tip} ${-a} ${tip} 0`,
+      `C ${tip} ${a} ${mid} ${a * 0.5} ${x0} ${a}`,
+      "Z",
+    ].join(" ");
+  }
+  const t = (s - 0.5) / 0.5;
+  const a = halfHeight * 0.55 * (1 - 0.4 * t);
+  const n = a * (1 - t) * 0.7;
+  return [
+    `M ${x0} ${-a}`,
+    `C ${x0 / 2} ${-a} ${x0 / 2} ${-n} 0 ${-n}`,
+    `C ${x1 / 2} ${-n} ${x1 / 2} ${-a} ${x1} ${-a}`,
+    `L ${x1} ${a}`,
+    `C ${x1 / 2} ${a} ${x1 / 2} ${n} 0 ${n}`,
+    `C ${x0 / 2} ${n} ${x0 / 2} ${a} ${x0} ${a}`,
+    "Z",
+  ].join(" ");
+}
+
+interface ProgressSegmentProps {
+  index: number;
+  geometry: SegmentGeometry;
+  progress: SharedValue<number>;
+  color: string;
+}
+
+// Preenche o bloco como líquido; termina no fim do seu trecho, então o último
+// bloco fica completo junto com o tempo
+function ProgressSegment({
+  index,
+  geometry,
+  progress,
+  color,
+}: ProgressSegmentProps) {
+  const animatedProps = useAnimatedProps(() => {
+    const { center, innerRadius, outerRadius, step, inset } = geometry;
+    // A partir do segundo bloco, o líquido começa quando a gota encosta
+    const delay = index === 0 ? 0 : SEGMENT_DROP / 2;
+    const fill = clamp01(
+      (progress.value * SEGMENT_COUNT - index - delay) / (1 - delay),
+    );
+    const startDeg = index * step + inset;
+    const endDeg = startDeg + (step - inset * 2) * fill;
+    // Some nas pontas, para o bloco começar e terminar com a borda reta
+    const wave =
+      (outerRadius - innerRadius) *
+      SEGMENT_WAVE_AMPLITUDE *
+      Math.sin(Math.PI * fill);
+    const phase = progress.value * SEGMENT_COUNT * SEGMENT_WAVES * Math.PI * 2;
+    return {
+      d: fillPath(
+        center,
+        innerRadius,
+        outerRadius,
+        startDeg,
+        endDeg,
+        wave,
+        phase,
+      ),
+      opacity: fill > 0 ? 1 : 0,
+    };
+  });
+  return (
+    <AnimatedPath
+      fill={color}
+      stroke={color}
+      strokeWidth={geometry.cornerRadius * 2}
+      strokeLinejoin="round"
+      animatedProps={animatedProps}
+    />
+  );
+}
+
+interface SegmentDropProps {
+  index: number;
+  geometry: SegmentGeometry;
+  progress: SharedValue<number>;
+  color: string;
+}
+
+// Gota que sai do bloco `index` e dá cor ao próximo
+function SegmentDrop({ index, geometry, progress, color }: SegmentDropProps) {
+  const { center, midRadius, outerRadius, innerRadius, cornerRadius, gap } =
+    geometry;
+  const animatedProps = useAnimatedProps(() => {
+    const s = (progress.value * SEGMENT_COUNT - (index + 1)) / SEGMENT_DROP;
+    if (s <= 0 || s >= 1) return { d: "M 0 0", opacity: 0 };
+    const halfHeight = (outerRadius - innerRadius) / 2 + cornerRadius;
+    return {
+      d: dropPath(s, gap / 2 + cornerRadius, halfHeight),
+      opacity: 1,
+    };
+  });
+  const deg = (index + 1) * geometry.step;
+  return (
+    <G
+      transform={`rotate(${deg} ${center} ${center}) translate(${center} ${center - midRadius})`}
+    >
+      <AnimatedPath fill={color} animatedProps={animatedProps} />
+    </G>
+  );
+}
 
 export interface TimerCircleRef {
   start: () => void;
@@ -77,7 +285,6 @@ interface TimerCircleProps {
   timerId: TimerId;
   seconds: TimerSeconds;
   size: TimerSize;
-  label: string;
   onComplete?: () => void;
   // Volta automaticamente ao tempo inicial quando chega a zero
   resetOnComplete?: boolean;
@@ -94,7 +301,6 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
       timerId,
       seconds,
       size,
-      label,
       onComplete,
       resetOnComplete = false,
       expanded,
@@ -105,25 +311,31 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
     },
     ref,
   ) {
+    const totalMs = seconds * 1000;
     const [remaining, setRemaining] = useState<number>(seconds);
     const [running, setRunning] = useState<boolean>(false);
 
     const widthScale = useSharedValue(1);
     const borderProgress = useSharedValue(0);
-    const prevRunningRef = useRef(false);
     const lastPauseTapRef = useRef(0);
     const rewindUntilRef = useRef(0);
-
+    // O tempo é medido pelo relógio, não por ticks: endAt é quando o timer
+    // zera, e remainingMs guarda o que sobra enquanto está pausado. Assim o
+    // número, o anel e o fim (som) ficam sincronizados e sem atraso acumulado.
+    const endAtRef = useRef<number | null>(null);
+    const remainingMsRef = useRef(totalMs);
+    const tickRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const onCompleteRef = useRef(onComplete);
     useEffect(() => {
-      const justStarted = running && !prevRunningRef.current;
-      prevRunningRef.current = running;
-      if (!justStarted) return;
-      const durationMs = remaining * 1000;
-      borderProgress.value = withTiming(1, {
-        duration: durationMs,
-        easing: Easing.linear,
-      });
-    }, [running, remaining, borderProgress]);
+      onCompleteRef.current = onComplete;
+    }, [onComplete]);
+
+    const clearTick = useCallback(() => {
+      if (tickRef.current) clearTimeout(tickRef.current);
+      tickRef.current = null;
+    }, []);
+
+    useEffect(() => clearTick, [clearTick]);
 
     useEffect(() => {
       const targetScale = expanded && running ? 2 : 1;
@@ -134,33 +346,48 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
     }, [expanded, running, widthScale]);
 
     useEffect(() => {
+      clearTick();
+      endAtRef.current = null;
+      remainingMsRef.current = seconds * 1000;
       setRemaining(seconds);
       setRunning(false);
       borderProgress.value = 0;
       widthScale.value = 1;
-    }, [seconds, borderProgress, widthScale]);
+    }, [seconds, borderProgress, widthScale, clearTick]);
 
-    const reset = useCallback(() => {
+    // Para a contagem e volta ao tempo inicial, sem avisar o fim
+    const stopAndRestore = useCallback(() => {
+      clearTick();
       cancelAnimation(borderProgress);
+      endAtRef.current = null;
+      remainingMsRef.current = totalMs;
       setRemaining(seconds);
       setRunning(false);
       onRunningChange?.(timerId, false);
+    }, [
+      borderProgress,
+      clearTick,
+      onRunningChange,
+      seconds,
+      timerId,
+      totalMs,
+    ]);
+
+    const reset = useCallback(() => {
+      stopAndRestore();
       widthScale.value = withTiming(1, {
         duration: DURATION_MS,
         easing: Easing.out(Easing.cubic),
       });
       borderProgress.value = withTiming(0, { duration: 300 });
-    }, [seconds, onRunningChange, timerId, widthScale, borderProgress]);
+    }, [stopAndRestore, widthScale, borderProgress]);
 
     // Finaliza o timer: zera o estado e retrocede o anel até o início
     const finish = useCallback(() => {
-      cancelAnimation(borderProgress);
       cancelAnimation(widthScale);
       lastPauseTapRef.current = 0;
       rewindUntilRef.current = Date.now() + REWIND_MS;
-      setRemaining(seconds);
-      setRunning(false);
-      onRunningChange?.(timerId, false);
+      stopAndRestore();
       widthScale.value = withTiming(1, {
         duration: DURATION_MS,
         easing: Easing.out(Easing.cubic),
@@ -169,39 +396,79 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
         duration: REWIND_MS,
         easing: Easing.out(Easing.cubic),
       });
-    }, [seconds, onRunningChange, timerId, widthScale, borderProgress]);
+    }, [stopAndRestore, widthScale, borderProgress]);
 
-    useEffect(() => {
-      if (!running) return;
-      if (remaining <= 0) {
-        if (resetOnComplete) finish();
-        else setRunning(false);
-        onComplete?.();
-        return;
+    const complete = useCallback(() => {
+      clearTick();
+      endAtRef.current = null;
+      if (resetOnComplete) {
+        finish();
+      } else {
+        remainingMsRef.current = 0;
+        setRemaining(0);
+        setRunning(false);
       }
-      const t = setInterval(() => setRemaining((r) => r - 1), 1000);
-      return () => clearInterval(t);
-    }, [running, remaining, onComplete, resetOnComplete, finish]);
+      onCompleteRef.current?.();
+    }, [clearTick, finish, resetOnComplete]);
 
-    const pause = useCallback(() => {
+    // Atualiza o número a cada virada de segundo e dispara o fim exatamente
+    // quando o tempo acaba
+    const tick = useCallback(() => {
+      const step = () => {
+        const endAt = endAtRef.current;
+        if (endAt === null) return;
+        const msLeft = endAt - Date.now();
+        if (msLeft <= 0) {
+          complete();
+          return;
+        }
+        setRemaining(Math.ceil(msLeft / 1000));
+        tickRef.current = setTimeout(step, msLeft % 1000 || 1000);
+      };
+      step();
+    }, [complete]);
+
+    const run = useCallback(() => {
+      const msLeft = remainingMsRef.current;
+      if (msLeft <= 0) return false;
+      clearTick();
+      endAtRef.current = Date.now() + msLeft;
+      // O anel parte de onde o tempo está e termina junto com ele
+      borderProgress.value = 1 - msLeft / totalMs;
+      borderProgress.value = withTiming(1, {
+        duration: msLeft,
+        easing: Easing.linear,
+      });
+      setRunning(true);
+      tick();
+      return true;
+    }, [borderProgress, clearTick, tick, totalMs]);
+
+    const halt = useCallback(() => {
+      if (endAtRef.current !== null) {
+        remainingMsRef.current = Math.max(0, endAtRef.current - Date.now());
+        endAtRef.current = null;
+      }
+      clearTick();
       cancelAnimation(borderProgress);
       setRunning(false);
+    }, [borderProgress, clearTick]);
+
+    const pause = useCallback(() => {
+      halt();
       onRunningChange?.(timerId, false);
-    }, [onRunningChange, timerId, borderProgress]);
+    }, [halt, onRunningChange, timerId]);
 
     useImperativeHandle(
       ref,
       () => ({
         start() {
-          if (remaining > 0) {
-            setRunning(true);
-            onRunningChange?.(timerId, true);
-          }
+          if (run()) onRunningChange?.(timerId, true);
         },
         reset,
         pause,
       }),
-      [remaining, onRunningChange, timerId, reset, pause],
+      [run, onRunningChange, timerId, reset, pause],
     );
 
     const toggle = () => {
@@ -218,31 +485,58 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
         onDoubleTap();
         return;
       }
-      lastPauseTapRef.current = onDoubleTap && running ? now : 0;
+      const isRunning = endAtRef.current !== null;
+      lastPauseTapRef.current = onDoubleTap && isRunning ? now : 0;
       onPressAction?.();
-      if (remaining <= 0) reset();
-      else {
-        setRunning((r) => {
-          const next = !r;
-          if (r && !next) cancelAnimation(borderProgress);
-          onRunningChange?.(timerId, next);
-          return next;
-        });
-      }
+      if (remainingMsRef.current <= 0) reset();
+      else if (isRunning) pause();
+      else if (run()) onRunningChange?.(timerId, true);
     };
 
-    const { width } = useWindowDimensions();
+    const { width, height } = useWindowDimensions();
     const isLarge = size === "large";
-    const horizontalMargin = 40;
-    const maxLargeDimension = (width - horizontalMargin * 2) / 2;
-    const baseDimension = isLarge
-      ? Math.min(width * 0.45, 180, maxLargeDimension)
-      : Math.min(width * 0.28, 110);
-    const dimension = baseDimension;
+    // Cresce com a tela (tablets inclusive), limitado pela altura para caber a
+    // coluna de timers e pela largura para caber expandido (2x) enquanto roda
+    const largeDimension = Math.min(
+      width * 0.4,
+      height * 0.28,
+      (width - 48) / 2,
+    );
+    const dimension = isLarge ? largeDimension : largeDimension * 0.7;
     const fontSize = isLarge ? dimension * 0.45 : dimension * 0.22;
-    const strokeWidth = 6;
-    const radius = dimension / 2 - strokeWidth / 2;
-    const circumference = 2 * Math.PI * radius;
+    const center = dimension / 2;
+    const cornerRadius = dimension * 0.025;
+    const outerRadius = center - dimension * 0.04 - cornerRadius;
+    const innerRadius = outerRadius - dimension * 0.11 + cornerRadius * 2;
+    const geometry = useMemo<SegmentGeometry>(() => {
+      const step = 360 / SEGMENT_COUNT;
+      const midRadius = (innerRadius + outerRadius) / 2;
+      const inset =
+        SEGMENT_GAP_DEG / 2 + (cornerRadius / midRadius) * (180 / Math.PI);
+      return {
+        center,
+        innerRadius,
+        outerRadius,
+        midRadius,
+        cornerRadius,
+        step,
+        inset,
+        gap: (SEGMENT_GAP_DEG * Math.PI * midRadius) / 180,
+      };
+    }, [center, innerRadius, outerRadius, cornerRadius]);
+    const segmentPaths = useMemo(
+      () =>
+        Array.from({ length: SEGMENT_COUNT }, (_, i) =>
+          segmentPath(
+            center,
+            innerRadius,
+            outerRadius,
+            i * geometry.step + geometry.inset,
+            (i + 1) * geometry.step - geometry.inset,
+          ),
+        ),
+      [center, innerRadius, outerRadius, geometry],
+    );
 
     const isExpandable = true;
     const hasBorderProgress = true;
@@ -260,10 +554,6 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
         borderRadius: sizeVal / 2,
       };
     }, [dimension, isExpandable]);
-
-    const animatedProgressProps = useAnimatedProps(() => ({
-      strokeDashoffset: circumference * (1 - borderProgress.value),
-    }));
 
     const animatedContentStyle = useAnimatedStyle(() => {
       if (!isExpandable) return {};
@@ -298,26 +588,34 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
               viewBox={`0 0 ${dimension} ${dimension}`}
               style={styles.progressRing}
             >
-              <Circle
-                cx={dimension / 2}
-                cy={dimension / 2}
-                r={radius}
-                stroke={colors.border}
-                strokeWidth={strokeWidth}
-                fill="none"
-              />
-              <AnimatedCircle
-                cx={dimension / 2}
-                cy={dimension / 2}
-                r={radius}
-                stroke={colors.accent}
-                strokeWidth={strokeWidth}
-                fill="none"
-                strokeLinecap="round"
-                strokeDasharray={`${circumference} ${circumference}`}
-                animatedProps={animatedProgressProps}
-                transform={`rotate(-90 ${dimension / 2} ${dimension / 2})`}
-              />
+              {segmentPaths.map((d, i) => (
+                <Path
+                  key={`base-${i}`}
+                  d={d}
+                  fill={colors.border}
+                  stroke={colors.border}
+                  strokeWidth={cornerRadius * 2}
+                  strokeLinejoin="round"
+                />
+              ))}
+              {segmentPaths.map((_, i) => (
+                <ProgressSegment
+                  key={`fill-${i}`}
+                  index={i}
+                  geometry={geometry}
+                  progress={borderProgress}
+                  color={colors.accent}
+                />
+              ))}
+              {segmentPaths.slice(1).map((_, i) => (
+                <SegmentDrop
+                  key={`drop-${i}`}
+                  index={i}
+                  geometry={geometry}
+                  progress={borderProgress}
+                  color={colors.accent}
+                />
+              ))}
             </Svg>
           )}
           <Animated.View
@@ -331,11 +629,6 @@ const TimerCircle = forwardRef<TimerCircleRef, TimerCircleProps>(
               ]}
             >
               {remaining}
-            </Text>
-            <Text
-              style={[styles.timerLabelBase, { color: colors.textSecondary }]}
-            >
-              {label}
             </Text>
           </Animated.View>
         </Animated.View>
@@ -423,15 +716,54 @@ export default function HomeScreen() {
     secondaryTimerSeconds,
     scoreColumns,
     participantsByTeam,
+    setLastPlayedTeam,
+    openScoresAfterTurn,
   } = useApp();
+  const { width, height } = useWindowDimensions();
+  const isTablet = Math.min(width, height) >= TABLET_MIN_SIDE;
   const [expandedTimer, setExpandedTimer] = useState<TimerId | null>(null);
-  const [isAlarmPlaying, setIsAlarmPlaying] = useState<boolean>(false);
+  const [settledTimer, setSettledTimer] = useState<TimerId | null>(null);
   const [turn, setTurn] = useState<Turn>(INITIAL_TURN);
   const [isRestartOrderConfirmOpen, setIsRestartOrderConfirmOpen] =
     useState(false);
+  // Celular: partida recém-terminada aguardando pontuação no modal. O id faz
+  // cada partida abrir um modal novo, com o lançamento destravado.
+  const [pendingMatch, setPendingMatch] = useState<{
+    id: number;
+    team: string;
+    player: string | null;
+  } | null>(null);
   const timer30Ref = useRef<TimerCircleRef>(null);
   const timer15Ref = useRef<TimerCircleRef>(null);
-  const alarmSoundRef = useRef<AudioPlayer | null>(null);
+  // Sons carregados uma vez só, para tocarem na hora em que são disparados
+  const alarmPlayer = useAudioPlayer(
+    ALARM_SOUNDS[selectedAlarmId] ?? ALARM_SOUNDS.alarm2,
+  );
+  const startPlayer = useAudioPlayer(START_SOUND);
+
+  useEffect(() => {
+    setAudioModeAsync({
+      playsInSilentMode: true,
+      interruptionMode: "duckOthers",
+      shouldPlayInBackground: false,
+    }).catch(() => {});
+  }, []);
+
+  // Ao terminar, pausa e volta ao início, pronto para o próximo disparo. O
+  // pause é obrigatório: no Android o player segue "tocando" depois do fim, e
+  // o seek sozinho faria o som recomeçar (o alarme ficava em loop).
+  useEffect(() => {
+    const players = [alarmPlayer, startPlayer];
+    const subscriptions = players.map((player) => {
+      player.loop = false;
+      return player.addListener("playbackStatusUpdate", (status) => {
+        if (!status.didJustFinish) return;
+        player.pause();
+        void player.seekTo(0).catch(() => {});
+      });
+    });
+    return () => subscriptions.forEach((subscription) => subscription.remove());
+  }, [alarmPlayer, startPlayer]);
 
   const currentTurn = useMemo(
     () => getTurnPlayer(turn, scoreColumns, participantsByTeam),
@@ -448,10 +780,39 @@ export default function HomeScreen() {
   // Refs para os callbacks dos timers sempre usarem os times atuais.
   const teamsRef = useRef({ scoreColumns, participantsByTeam });
   teamsRef.current = { scoreColumns, participantsByTeam };
+  const currentTeamRef = useRef<string | null>(null);
+  const currentPlayerRef = useRef<string | null>(null);
+  useEffect(() => {
+    currentTeamRef.current = currentTurn?.team ?? null;
+    currentPlayerRef.current = currentTurn?.player ?? null;
+  }, [currentTurn]);
   const advanceTurn = useCallback(() => {
+    // A pontuação da partida vai, por padrão, para quem acabou de jogar
+    const playedTeam = currentTeamRef.current;
+    setLastPlayedTeam(playedTeam);
     const { scoreColumns: order, participantsByTeam: players } = teamsRef.current;
     setTurn((current) => nextTurn(current, order, players));
-  }, []);
+    // No tablet a pontuação já aparece ao lado; no celular, abre o modal se pedido
+    if (playedTeam && !isTablet && openScoresAfterTurn) {
+      setPendingMatch({
+        id: Date.now(),
+        team: playedTeam,
+        player: currentPlayerRef.current,
+      });
+    }
+  }, [isTablet, openScoresAfterTurn, setLastPlayedTeam]);
+
+  // No tablet, a pontuação fica ao lado: some assim que um timer roda e só
+  // volta quando nenhum timer ficou rodando durante o atraso
+  useEffect(() => {
+    const timeout = setTimeout(
+      () => setSettledTimer(expandedTimer),
+      SCORES_PANEL_DELAY_MS,
+    );
+    return () => clearTimeout(timeout);
+  }, [expandedTimer]);
+  const showScoresPanel =
+    isTablet && expandedTimer === null && settledTimer === null;
 
   const handleRestartTimers = useCallback(() => {
     setExpandedTimer(null);
@@ -468,23 +829,15 @@ export default function HomeScreen() {
     setTurn((current) => previousTurn(current, order, players));
   }, []);
 
-  const stopAlarm = useCallback(async () => {
+  const stopAlarm = useCallback(() => {
     try {
-      const sound = alarmSoundRef.current;
-      if (sound) {
-        sound.pause();
-        await sound.seekTo(0);
-        sound.removeAllListeners("playbackStatusUpdate");
-        sound.remove();
-        alarmSoundRef.current = null;
-      }
-      setIsAlarmPlaying(false);
+      alarmPlayer.pause();
+      void alarmPlayer.seekTo(0).catch(() => {});
     } catch (e) {
       const err = e as { message?: string };
       console.warn("Erro ao parar alarme:", err?.message ?? e);
-      setIsAlarmPlaying(false);
     }
-  }, []);
+  }, [alarmPlayer]);
 
   // Volta a vez para o primeiro jogador do primeiro time, seguindo a ordem da tela de times
   const handleRestartOrder = useCallback(() => {
@@ -493,59 +846,34 @@ export default function HomeScreen() {
     setTurn(INITIAL_TURN);
     timer30Ref.current?.reset();
     timer15Ref.current?.reset();
-    void stopAlarm();
+    stopAlarm();
   }, [stopAlarm]);
 
-  const playAlarm = useCallback(async () => {
-    const source = ALARM_SOUNDS[selectedAlarmId] ?? ALARM_SOUNDS.alarm2;
+  const playSound = useCallback(async (player: AudioPlayer, label: string) => {
     try {
-      await stopAlarm();
-      await setAudioModeAsync({
-        playsInSilentMode: true,
-        interruptionMode: "duckOthers",
-        shouldPlayInBackground: false,
-      });
-      const sound = createAudioPlayer(source);
-      alarmSoundRef.current = sound;
-      setIsAlarmPlaying(true);
-      sound.addListener("playbackStatusUpdate", (status) => {
-        if (status.isLoaded && status.didJustFinish && !status.loop) {
-          sound.removeAllListeners("playbackStatusUpdate");
-          sound.remove();
-          alarmSoundRef.current = null;
-          setIsAlarmPlaying(false);
-        }
-      });
-      sound.play();
+      // Normalmente já está parado no início; se ainda estiver tocando ou
+      // parado no meio, para e volta antes, para tocar uma única vez do começo
+      if (player.playing || player.currentTime > 0) {
+        player.pause();
+        await player.seekTo(0);
+      }
+      player.play();
     } catch (e) {
       const err = e as { message?: string };
-      console.warn("Erro ao tocar alarme:", err?.message ?? e);
-      Vibration.vibrate(ALARM_VIBRATION_PATTERN);
-      setIsAlarmPlaying(false);
+      console.warn(`Erro ao tocar ${label}:`, err?.message ?? e);
+      return false;
     }
-  }, [stopAlarm, selectedAlarmId]);
-
-  const playStartSound = useCallback(async () => {
-    try {
-      await setAudioModeAsync({
-        playsInSilentMode: true,
-        interruptionMode: "duckOthers",
-        shouldPlayInBackground: false,
-      });
-      const sound = createAudioPlayer(START_SOUND);
-      let subscription: { remove(): void } | null = null;
-      subscription = sound.addListener("playbackStatusUpdate", (status) => {
-        if (status.isLoaded && status.didJustFinish && !status.loop) {
-          subscription?.remove();
-          sound.remove();
-        }
-      });
-      sound.play();
-    } catch (e) {
-      const err = e as { message?: string };
-      console.warn("Erro ao tocar start:", err?.message ?? e);
-    }
+    return true;
   }, []);
+
+  const playAlarm = useCallback(async () => {
+    const played = await playSound(alarmPlayer, "alarme");
+    if (!played) Vibration.vibrate(ALARM_VIBRATION_PATTERN);
+  }, [alarmPlayer, playSound]);
+
+  const playStartSound = useCallback(() => {
+    void playSound(startPlayer, "start");
+  }, [playSound, startPlayer]);
 
   const handleRunningChange = useCallback(
     (timerId: TimerId, isRunning: boolean) => {
@@ -607,176 +935,207 @@ export default function HomeScreen() {
   );
 
   return (
-    <View style={themedStyles.container}>
-      <View style={styles.playerCalloutWrapper}>
-        <Text
-          style={[styles.playerCalloutLabel, { color: colors.textSecondary }]}
-        >
-          Agora na vez de
-        </Text>
-        <Text
-          style={[styles.playerCalloutName, { color: colors.accent }]}
-          numberOfLines={1}
-          ellipsizeMode="tail"
-        >
-          {currentPlayerName ?? "—"}
-        </Text>
-        {!hasPlayers ? (
+    <View style={[styles.screenRow, { backgroundColor: colors.background }]}>
+      <Animated.View
+        layout={LinearTransition.duration(300)}
+        style={themedStyles.container}
+      >
+        <View style={styles.playerCalloutWrapper}>
           <Text
-            style={[styles.playerCalloutHint, { color: colors.textTertiary }]}
+            style={[styles.playerCalloutLabel, { color: colors.textSecondary }]}
           >
-            Adicione times e jogadores em Pontuações
+            Agora na vez de
           </Text>
-        ) : activeTeamsCount < 2 ? (
           <Text
-            style={[styles.playerCalloutHint, { color: colors.textTertiary }]}
-          >
-            Cadastre pelo menos 2 times com jogadores para alternar a vez
-          </Text>
-        ) : (
-          <Text
-            style={[styles.playerCalloutHint, { color: colors.textTertiary }]}
+            style={[styles.playerCalloutName, { color: colors.accent }]}
             numberOfLines={1}
+            ellipsizeMode="tail"
           >
-            {currentTurn.team}
+            {currentPlayerName ?? "—"}
           </Text>
-        )}
-      </View>
+          {!hasPlayers ? (
+            <Text
+              style={[styles.playerCalloutHint, { color: colors.textTertiary }]}
+            >
+              Adicione times e jogadores em Pontuações
+            </Text>
+          ) : activeTeamsCount < 2 ? (
+            <Text
+              style={[styles.playerCalloutHint, { color: colors.textTertiary }]}
+            >
+              Cadastre pelo menos 2 times com jogadores para alternar a vez
+            </Text>
+          ) : (
+            <Text
+              style={[styles.playerCalloutHint, { color: colors.textTertiary }]}
+              numberOfLines={1}
+            >
+              {currentTurn.team}
+            </Text>
+          )}
+        </View>
 
-      <View style={styles.topBar}>
-        <TouchableOpacity
-          onPress={() => router.push("/alarm" as never)}
-          activeOpacity={0.8}
-          style={themedStyles.topBarButton}
-        >
-          <Feather name="volume-2" size={22} color={colors.text} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={themedStyles.topBarButton}
-          onPress={() => router.push("/score" as never)}
-          activeOpacity={0.8}
-        >
-          <Octicons name="trophy" size={20} color={colors.text} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={themedStyles.topBarButton}
-          onPress={toggleTheme}
-          activeOpacity={0.8}
-        >
-          <Feather
-            name={themeMode === "dark" ? "sun" : "moon"}
-            size={22}
-            color={colors.text}
-          />
-        </TouchableOpacity>
-      </View>
-
-      <View style={styles.timersRow}>
-        <View style={styles.timerControlsRow}>
+        <View style={styles.topBar}>
           <TouchableOpacity
-            onPress={() => setIsRestartOrderConfirmOpen(true)}
+            onPress={() => router.push("/alarm" as never)}
             activeOpacity={0.8}
-            disabled={isRestartOrderDisabled}
-            style={[
-              isRestartOrderDisabled && styles.timerControlButtonDisabled,
-            ]}
+            style={themedStyles.topBarButton}
           >
-            <Ionicons name="play-skip-back" size={30} color={colors.text} />
+            <Feather name="volume-2" size={22} color={colors.text} />
           </TouchableOpacity>
           <TouchableOpacity
-            onPress={handlePreviousPlayer}
+            style={themedStyles.topBarButton}
+            onPress={() => router.push("/score" as never)}
             activeOpacity={0.8}
-            disabled={!hasPlayers || isAtFirstTurn}
-            style={[
-              (!hasPlayers || isAtFirstTurn) &&
-                styles.timerControlButtonDisabled,
-            ]}
           >
-            <Ionicons name="play-back" size={32} color={colors.text} />
+            <Octicons name="trophy" size={20} color={colors.text} />
           </TouchableOpacity>
           <TouchableOpacity
-            onPress={handleRestartTimers}
+            style={themedStyles.topBarButton}
+            onPress={toggleTheme}
             activeOpacity={0.8}
-            disabled={!expandedTimer}
-            style={[!expandedTimer && styles.timerControlButtonDisabled]}
           >
-            <Ionicons name="refresh" size={40} color={colors.text} />
+            <Feather
+              name={themeMode === "dark" ? "sun" : "moon"}
+              size={22}
+              color={colors.text}
+            />
           </TouchableOpacity>
         </View>
-        <TimerCircle
-          timerId="primary"
-          ref={timer30Ref}
-          seconds={PRIMARY_TIMER_SECONDS}
-          size="large"
-          label="30s"
-          expanded={expandedTimer === "primary"}
-          onRunningChange={handleRunningChange}
-          onComplete={handle30sComplete}
-          resetOnComplete
-          onPressAction={() => {
-            timer15Ref.current?.reset();
-            void stopAlarm();
-          }}
-          onDoubleTap={handleFinishTurn}
-          colors={colors}
-        />
-        <View style={styles.secondaryTimerRow}>
+
+        <View style={styles.timersRow}>
+          <View style={styles.timerControlsRow}>
+            <TouchableOpacity
+              onPress={() => setIsRestartOrderConfirmOpen(true)}
+              activeOpacity={0.8}
+              disabled={isRestartOrderDisabled}
+              style={[
+                isRestartOrderDisabled && styles.timerControlButtonDisabled,
+              ]}
+            >
+              <Ionicons name="play-skip-back" size={30} color={colors.text} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={handlePreviousPlayer}
+              activeOpacity={0.8}
+              disabled={!hasPlayers || isAtFirstTurn}
+              style={[
+                (!hasPlayers || isAtFirstTurn) &&
+                  styles.timerControlButtonDisabled,
+              ]}
+            >
+              <Ionicons name="play-back" size={32} color={colors.text} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={handleRestartTimers}
+              activeOpacity={0.8}
+              disabled={!expandedTimer}
+              style={[!expandedTimer && styles.timerControlButtonDisabled]}
+            >
+              <Ionicons name="refresh" size={40} color={colors.text} />
+            </TouchableOpacity>
+          </View>
           <TimerCircle
-            timerId="secondary"
-            ref={timer15Ref}
-            seconds={secondaryTimerSeconds}
-            size="small"
-            label={`${secondaryTimerSeconds}s`}
-            expanded={expandedTimer === "secondary"}
+            timerId="primary"
+            ref={timer30Ref}
+            seconds={PRIMARY_TIMER_SECONDS}
+            size="large"
+            expanded={expandedTimer === "primary"}
             onRunningChange={handleRunningChange}
-            onComplete={handle15sComplete}
+            onComplete={handle30sComplete}
+            resetOnComplete
             onPressAction={() => {
-              timer30Ref.current?.reset();
+              timer15Ref.current?.reset();
+              stopAlarm();
             }}
+            onDoubleTap={handleFinishTurn}
             colors={colors}
           />
-          <TouchableOpacity
-            style={[
-              styles.editTimerButton,
-              {
-                backgroundColor: colors.surface,
-                position: "absolute",
-                right: -60,
-              },
-            ]}
-            onPress={() => router.push("/edit-time" as never)}
-            activeOpacity={0.8}
-          >
-            <FontAwesome6 name="pen" size={20} color={colors.text} />
-          </TouchableOpacity>
+          <View style={styles.secondaryTimerRow}>
+            <TimerCircle
+              timerId="secondary"
+              ref={timer15Ref}
+              seconds={secondaryTimerSeconds}
+              size="small"
+              expanded={expandedTimer === "secondary"}
+              onRunningChange={handleRunningChange}
+              onComplete={handle15sComplete}
+              onPressAction={() => {
+                timer30Ref.current?.reset();
+              }}
+              colors={colors}
+            />
+            <TouchableOpacity
+              style={[
+                styles.editTimerButton,
+                {
+                  backgroundColor: colors.surface,
+                  position: "absolute",
+                  right: -60,
+                },
+              ]}
+              onPress={() => router.push("/edit-time" as never)}
+              activeOpacity={0.8}
+            >
+              <FontAwesome6 name="pen" size={20} color={colors.text} />
+            </TouchableOpacity>
+          </View>
         </View>
-      </View>
 
-      <TouchableOpacity
-        onPress={() => router.push("/teams" as never)}
-        activeOpacity={0.85}
-        style={[
-          styles.teamsFab,
-          { backgroundColor: colors.primary, shadowColor: "#000" },
-        ]}
-      >
-        <FontAwesome6 name="chess-knight" size={22} color={colors.background} />
-      </TouchableOpacity>
+        <TouchableOpacity
+          onPress={() => router.push("/teams" as never)}
+          activeOpacity={0.85}
+          style={[
+            styles.teamsFab,
+            { backgroundColor: colors.primary, shadowColor: "#000" },
+          ]}
+        >
+          <FontAwesome6 name="chess-knight" size={22} color={colors.background} />
+        </TouchableOpacity>
 
-      <ConfirmDialog
-        visible={isRestartOrderConfirmOpen}
-        title="Reiniciar ordem?"
-        message={`A vez volta para ${getTurnPlayer(INITIAL_TURN, scoreColumns, participantsByTeam)?.player ?? "o primeiro jogador"}, o primeiro da ordem definida em Times.`}
-        confirmLabel="Reiniciar"
-        onConfirm={handleRestartOrder}
-        onCancel={() => setIsRestartOrderConfirmOpen(false)}
-        colors={colors}
-      />
+        <ConfirmDialog
+          visible={isRestartOrderConfirmOpen}
+          title="Reiniciar ordem?"
+          message={`A vez volta para ${getTurnPlayer(INITIAL_TURN, scoreColumns, participantsByTeam)?.player ?? "o primeiro jogador"}, o primeiro da ordem definida em Times.`}
+          confirmLabel="Reiniciar"
+          onConfirm={handleRestartOrder}
+          onCancel={() => setIsRestartOrderConfirmOpen(false)}
+          colors={colors}
+        />
+        {pendingMatch && !isTablet ? (
+          <MatchPointsModal
+            key={pendingMatch.id}
+            playedTeam={pendingMatch.team}
+            playedPlayer={pendingMatch.player}
+            onClose={() => setPendingMatch(null)}
+          />
+        ) : null}
+      </Animated.View>
+      {showScoresPanel ? (
+        <Animated.View
+          entering={FadeInRight.duration(250)}
+          exiting={FadeOutRight.duration(200)}
+          style={[
+            styles.scoresPanel,
+            { width: Math.min(460, width * 0.42), borderColor: colors.border },
+          ]}
+        >
+          <ScoresPanel compact />
+        </Animated.View>
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  screenRow: {
+    flex: 1,
+    flexDirection: "row",
+  },
+  scoresPanel: {
+    borderLeftWidth: 1,
+    paddingTop: 24,
+  },
   containerBase: {
     flex: 1,
     paddingTop: 60,
@@ -934,10 +1293,6 @@ const styles = StyleSheet.create({
   timerValueBase: {
     fontFamily: "AlfaSlabOne",
     // fontWeight: "800",
-  },
-  timerLabelBase: {
-    fontSize: 12,
-    marginTop: 4,
   },
   teamsFab: {
     position: "absolute",
