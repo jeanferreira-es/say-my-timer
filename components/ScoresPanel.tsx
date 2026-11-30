@@ -1,8 +1,10 @@
 import { Ionicons, Octicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { useRouter } from "expo-router";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  Alert,
+  Platform,
   ScrollView,
   StyleSheet,
   Switch,
@@ -11,12 +13,18 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import Animated, { FadeInDown, FadeOut } from "react-native-reanimated";
 
 import {
   TOTAL_ROW_ID,
   type ThemeColors,
   useApp,
 } from "../context/AppContext";
+import {
+  normalizeScoreInput,
+  parseScore,
+  sanitizeScoreInput,
+} from "../utils/scoreInput";
 import {
   TEAM_CARD_TEXT,
   type TeamStyle,
@@ -36,7 +44,16 @@ export const shortRoundLabel = (roundId: string) =>
   roundId.replace(/\s*Rodada\s*/i, "").trim() || roundId;
 
 export const formatPoints = (points: number) =>
-  points === 1 ? "1 ponto" : `${points} pontos`;
+  Math.abs(points) === 1 ? `${points} ponto` : `${points} pontos`;
+
+// "+5", "-2", "0"
+const formatSigned = (points: number) =>
+  points > 0 ? `+${points}` : String(points);
+
+// Tempo para desfazer "Finalizar rodada"
+const FINISH_UNDO_WINDOW_MS = 6000;
+// No iOS o teclado "numeric" não tem sinal de menos
+const SCORE_KEYBOARD = Platform.OS === "ios" ? "numbers-and-punctuation" : "numeric";
 
 interface TeamBadgeProps {
   teamIndex: number;
@@ -194,7 +211,7 @@ export function MatchPointsPicker({
                     },
                   ]}
                 >
-                  +{pending}
+                  {formatSigned(pending)}
                 </Text>
               </View>
             </TouchableOpacity>
@@ -275,20 +292,38 @@ interface RoundTrackerProps {
 function RoundTracker({ colors, roundIds }: RoundTrackerProps) {
   const {
     addRoundPoints,
+    canUndoFinishRound,
     canUndoRoundPoints,
     currentRoundId,
+    finishedRounds,
     finishMatch,
     finishRound,
     lastPlayedTeam,
     roundPoints,
     scoreColumns,
-    setCurrentRoundId,
+    selectRound,
+    skipRound,
+    undoFinishRound,
     undoRoundPoints,
   } = useApp();
   const [targetTeam, setTargetTeam] = useState<string | null>(
     lastPlayedTeam ?? scoreColumns[0] ?? null,
   );
   const [lastAdded, setLastAdded] = useState<string | null>(null);
+  // Rodada recém-finalizada, mostrada por alguns segundos com "Desfazer"
+  const [finishedNotice, setFinishedNotice] = useState<{
+    id: number;
+    roundId: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!finishedNotice) return;
+    const timeout = setTimeout(
+      () => setFinishedNotice(null),
+      FINISH_UNDO_WINDOW_MS,
+    );
+    return () => clearTimeout(timeout);
+  }, [finishedNotice]);
+  const showFinishedNotice = finishedNotice !== null && canUndoFinishRound;
 
   // Ao fim de cada partida, o alvo passa a ser o time que acabou de jogar
   const [seenLastPlayedTeam, setSeenLastPlayedTeam] = useState(lastPlayedTeam);
@@ -301,7 +336,6 @@ function RoundTracker({ colors, roundIds }: RoundTrackerProps) {
     targetTeam && scoreColumns.includes(targetTeam)
       ? targetTeam
       : (scoreColumns[0] ?? null);
-  const currentIndex = currentRoundId ? roundIds.indexOf(currentRoundId) : -1;
   const hasPending = Object.values(roundPoints).some((points) => points !== 0);
   const canSkip =
     currentRoundId !== null &&
@@ -319,9 +353,59 @@ function RoundTracker({ colors, roundIds }: RoundTrackerProps) {
     setLastAdded(null);
   };
 
-  const handleFinish = () => {
-    finishRound();
+  const commitRound = (nextRoundId?: string) => {
+    const finished = finishRound(nextRoundId);
     setLastAdded(null);
+    // O id novo reinicia o tempo do aviso, mesmo finalizando duas seguidas
+    if (finished) {
+      setFinishedNotice((prev) => ({
+        id: (prev?.id ?? 0) + 1,
+        roundId: finished,
+      }));
+    }
+  };
+
+  const handleFinish = () => commitRound();
+
+  const handleUndoFinish = () => {
+    undoFinishRound();
+    setFinishedNotice(null);
+  };
+
+  // Trocar de rodada com pontos pendentes pede uma decisão, para eles não
+  // irem parar na rodada errada
+  const handleSelectRound = (roundId: string) => {
+    if (roundId === currentRoundId) return;
+    if (!currentRoundId || !hasPending) {
+      selectRound(roundId);
+      setLastAdded(null);
+      setFinishedNotice(null);
+      return;
+    }
+    const summary = scoreColumns
+      .filter((team) => (roundPoints[team] ?? 0) !== 0)
+      .map((team) => `${team} ${formatSigned(roundPoints[team])}`)
+      .join(", ");
+    Alert.alert(
+      "Pontos ainda não lançados",
+      `${summary} na ${currentRoundId.toLowerCase()}. O que fazer antes de ir para a ${roundId.toLowerCase()}?`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Descartar pontos",
+          style: "destructive",
+          onPress: () => {
+            selectRound(roundId);
+            setLastAdded(null);
+            setFinishedNotice(null);
+          },
+        },
+        {
+          text: `Finalizar ${shortRoundLabel(currentRoundId)} e trocar`,
+          onPress: () => commitRound(roundId),
+        },
+      ],
+    );
   };
 
   const handleFinishMatch = () => {
@@ -332,7 +416,8 @@ function RoundTracker({ colors, roundIds }: RoundTrackerProps) {
   };
 
   const handleSkip = () => {
-    setCurrentRoundId(roundIds[currentIndex + 1] ?? null);
+    skipRound();
+    setFinishedNotice(null);
   };
 
   return (
@@ -347,14 +432,14 @@ function RoundTracker({ colors, roundIds }: RoundTrackerProps) {
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.chipsRow}
       >
-        {roundIds.map((roundId, index) => {
+        {roundIds.map((roundId) => {
           const isCurrent = roundId === currentRoundId;
-          const isDone = currentRoundId === null || index < currentIndex;
+          const isDone = finishedRounds.includes(roundId);
           return (
             <TouchableOpacity
               key={roundId}
               activeOpacity={0.8}
-              onPress={() => setCurrentRoundId(roundId)}
+              onPress={() => handleSelectRound(roundId)}
               accessibilityRole="button"
               accessibilityState={{ selected: isCurrent }}
               accessibilityLabel={`${roundId}${isDone ? ", finalizada" : ""}`}
@@ -474,6 +559,38 @@ function RoundTracker({ colors, roundIds }: RoundTrackerProps) {
           </View>
         </>
       )}
+
+      {showFinishedNotice ? (
+        <Animated.View
+          key={finishedNotice.id}
+          entering={FadeInDown.duration(200)}
+          exiting={FadeOut.duration(150)}
+          accessibilityLiveRegion="polite"
+          style={[styles.finishedNotice, { backgroundColor: colors.text }]}
+        >
+          <Ionicons
+            name="checkmark-circle"
+            size={18}
+            color={colors.background}
+          />
+          <Text
+            numberOfLines={1}
+            style={[styles.finishedNoticeText, { color: colors.background }]}
+          >
+            {finishedNotice.roundId} finalizada
+          </Text>
+          <TouchableOpacity
+            onPress={handleUndoFinish}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel={`Desfazer finalização da ${finishedNotice.roundId.toLowerCase()}`}
+          >
+            <Text style={[styles.finishedNoticeAction, { color: colors.accent }]}>
+              Desfazer
+            </Text>
+          </TouchableOpacity>
+        </Animated.View>
+      ) : null}
     </View>
   );
 }
@@ -542,7 +659,7 @@ function TeamScoreCard({
           </Text>
           {pending !== 0 ? (
             <Text style={[styles.totalPending, { color: colors.textTertiary }]}>
-              +{pending} na rodada
+              {formatSigned(pending)} na rodada
             </Text>
           ) : null}
         </View>
@@ -551,6 +668,10 @@ function TeamScoreCard({
       <View style={styles.roundsRow}>
         {rounds.map((round) => {
           const isCurrent = round.id === currentRoundId;
+          // Com pontos acumulados, a rodada atual só muda pelos botões, para o
+          // valor digitado e o acumulado não se somarem sem ninguém perceber
+          const isLocked = isCurrent && pending !== 0;
+          const base = parseScore(round.value);
           return (
             <View key={round.id} style={styles.roundField}>
               <Text
@@ -562,22 +683,76 @@ function TeamScoreCard({
               >
                 {shortRoundLabel(round.id)}
               </Text>
-              <TextInput
-                style={[
-                  styles.roundInput,
-                  {
-                    color: colors.text,
-                    backgroundColor: colors.inputBg,
-                    borderColor: isCurrent ? colors.accent : colors.inputBorder,
-                  },
-                ]}
-                value={round.value}
-                onChangeText={(value) => onChangeScore(round.id, value)}
-                placeholder="0"
-                placeholderTextColor={colors.placeholder}
-                keyboardType="numeric"
-                selectTextOnFocus
-              />
+              {isLocked ? (
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={() =>
+                    Alert.alert(
+                      "Rodada em andamento",
+                      `${team} tem ${formatSigned(pending)} acumulado na ${round.id.toLowerCase()}. Finalize a rodada ou desfaça os pontos para editar este valor à mão.`,
+                    )
+                  }
+                  accessibilityRole="button"
+                  accessibilityLabel={`${round.id}: ${base} mais ${pending} acumulado. Bloqueado enquanto a rodada está em andamento`}
+                  style={[
+                    styles.roundLocked,
+                    {
+                      backgroundColor: colors.inputBg,
+                      borderColor: colors.accent,
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.6}
+                    style={[styles.roundLockedText, { color: colors.text }]}
+                  >
+                    {base !== 0 ? (
+                      <>
+                        {base}
+                        <Text style={{ color: colors.accent }}>
+                          {" "}
+                          {formatSigned(pending)}
+                        </Text>
+                      </>
+                    ) : (
+                      <Text style={{ color: colors.accent }}>
+                        {formatSigned(pending)}
+                      </Text>
+                    )}
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <TextInput
+                  style={[
+                    styles.roundInput,
+                    {
+                      color: colors.text,
+                      backgroundColor: colors.inputBg,
+                      borderColor: isCurrent
+                        ? colors.accent
+                        : colors.inputBorder,
+                    },
+                  ]}
+                  value={round.value}
+                  onChangeText={(value) =>
+                    onChangeScore(round.id, sanitizeScoreInput(value))
+                  }
+                  onEndEditing={() => {
+                    const normalized = normalizeScoreInput(round.value);
+                    if (normalized !== round.value) {
+                      onChangeScore(round.id, normalized);
+                    }
+                  }}
+                  placeholder="0"
+                  placeholderTextColor={colors.placeholder}
+                  keyboardType={SCORE_KEYBOARD}
+                  maxLength={6}
+                  selectTextOnFocus
+                  accessibilityLabel={`${team}, ${round.id}`}
+                />
+              )}
             </View>
           );
         })}
@@ -611,16 +786,17 @@ export function ScoresPanel({ compact = false }: ScoresPanelProps) {
   );
   const roundIds = useMemo(() => inputRows.map((row) => row.id), [inputRows]);
 
+  // Total ao vivo: o que já está na tabela mais o acumulado da rodada atual,
+  // para o placar e o líder mudarem a cada ponto, sem esperar a rodada acabar
   const totalsByTeam = useMemo(() => {
     const totals: Record<string, number> = {};
     scoreColumns.forEach((team) => {
-      totals[team] = inputRows.reduce(
-        (sum, row) => sum + (parseFloat(row.scores[team] ?? "") || 0),
-        0,
-      );
+      totals[team] =
+        inputRows.reduce((sum, row) => sum + parseScore(row.scores[team]), 0) +
+        (roundPoints[team] ?? 0);
     });
     return totals;
-  }, [inputRows, scoreColumns]);
+  }, [inputRows, roundPoints, scoreColumns]);
 
   // Times com a maior pontuação; vazio enquanto ninguém pontuou
   const leaders = useMemo(() => {
@@ -988,6 +1164,36 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
     textAlign: "center",
+  },
+  finishedNotice: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  finishedNoticeText: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  finishedNoticeAction: {
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  roundLocked: {
+    height: 44,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderStyle: "dashed",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 4,
+  },
+  roundLockedText: {
+    fontSize: 15,
+    fontWeight: "700",
   },
   finishMatchButton: {
     alignSelf: "stretch",

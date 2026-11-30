@@ -11,6 +11,7 @@ import React, {
 import type { AlarmId } from "../config/alarms";
 import { ALARM_SOUNDS, DEFAULT_ALARM_ID } from "../config/alarms";
 import Colors from "../constants/Colors";
+import { parseScore } from "../utils/scoreInput";
 import type { TeamStyle } from "../utils/teamGradients";
 import {
   normalizePlayerName,
@@ -74,12 +75,24 @@ export interface AppContextValue {
   // Rodada em andamento: os pontos de cada partida acumulam por time e só vão
   // para a tabela ao finalizar a rodada. null = todas as rodadas finalizadas.
   currentRoundId: string | null;
-  setCurrentRoundId: (roundId: string | null) => void;
+  // Rodadas já finalizadas (ou puladas), independente da ordem em que foram
+  // jogadas: reabrir uma rodada não "desfinaliza" as seguintes.
+  finishedRounds: string[];
+  // Troca a rodada em andamento descartando os pontos ainda não lançados.
+  // Quem chama deve confirmar antes se houver pontos pendentes.
+  selectRound: (roundId: string) => void;
+  // Marca a rodada atual como finalizada sem pontuar (rodadas opcionais)
+  skipRound: () => void;
   roundPoints: Record<string, number>;
   addRoundPoints: (teamName: string, points: number) => void;
   undoRoundPoints: () => void;
   canUndoRoundPoints: boolean;
-  finishRound: () => void;
+  // Lança o acumulado na tabela e vai para `nextRoundId`, ou para a primeira
+  // rodada ainda não finalizada. Retorna a rodada que foi finalizada.
+  finishRound: (nextRoundId?: string) => string | null;
+  // Desfaz o último "finalizar rodada", enquanto nada mais mudou desde então
+  undoFinishRound: () => void;
+  canUndoFinishRound: boolean;
   // Guarda a partida no histórico (se alguém pontuou) e zera a tabela,
   // mantendo os times. Retorna se a partida foi guardada.
   finishMatch: () => boolean;
@@ -144,8 +157,18 @@ interface StoredMatch {
   teamStyles: Record<string, TeamStyle>;
   scores: ScoreRow[];
   currentRoundId: string | null;
+  // Ausente em partidas salvas por versões anteriores
+  finishedRounds?: string[];
   roundEntries: RoundEntry[];
   lastPlayedTeam: string | null;
+}
+
+// Estado logo antes de finalizar uma rodada, para poder desfazer
+interface FinishRoundSnapshot {
+  scores: ScoreRow[];
+  currentRoundId: string | null;
+  finishedRounds: string[];
+  roundEntries: RoundEntry[];
 }
 
 export const TOTAL_ROW_ID = "Total";
@@ -157,6 +180,14 @@ const defaultScores: ScoreRow[] = [
   { id: "3ª Rodada", scores: {} },
   { id: "Total", scores: {} },
 ];
+
+const ROUND_IDS = defaultScores
+  .map((row) => row.id)
+  .filter((id) => id !== TOTAL_ROW_ID);
+
+// Primeira rodada, na ordem da tabela, que ainda não foi finalizada
+const firstUnfinishedRound = (finished: string[]) =>
+  ROUND_IDS.find((id) => !finished.includes(id)) ?? null;
 
 export const lightTheme: ThemeColors = {
   background: Colors.light.background,
@@ -209,8 +240,11 @@ export function AppProvider({ children }: AppProviderProps) {
   const [currentRoundId, setCurrentRoundId] = useState<string | null>(
     defaultScores[0].id,
   );
+  const [finishedRounds, setFinishedRounds] = useState<string[]>([]);
   // Cada ponto lançado na rodada, em ordem, para permitir desfazer o último
   const [roundEntries, setRoundEntries] = useState<RoundEntry[]>([]);
+  const [finishRoundSnapshot, setFinishRoundSnapshot] =
+    useState<FinishRoundSnapshot | null>(null);
   const [lastPlayedTeam, setLastPlayedTeam] = useState<string | null>(null);
   const [matchHistory, setMatchHistory] = useState<MatchRecord[]>([]);
   // Só salva depois de ler o que já estava salvo, para não sobrescrever com vazio
@@ -423,6 +457,7 @@ export function AppProvider({ children }: AppProviderProps) {
 
   const updateScore = useCallback(
     (rowId: string, column: string, value: string) => {
+      setFinishRoundSnapshot(null);
       setScores((prev) =>
         prev.map((row) =>
           row.id === rowId
@@ -460,11 +495,19 @@ export function AppProvider({ children }: AppProviderProps) {
                 {},
             })),
           );
-          setCurrentRoundId(
+          const storedRoundId =
             match.currentRoundId === null ||
-              defaultScores.some((row) => row.id === match.currentRoundId)
+            ROUND_IDS.includes(match.currentRoundId)
               ? match.currentRoundId
-              : defaultScores[0].id,
+              : ROUND_IDS[0];
+          setCurrentRoundId(storedRoundId);
+          // Versões anteriores deduziam as finalizadas pela posição da atual
+          setFinishedRounds(
+            match.finishedRounds
+              ? match.finishedRounds.filter((id) => ROUND_IDS.includes(id))
+              : storedRoundId === null
+                ? ROUND_IDS
+                : ROUND_IDS.slice(0, ROUND_IDS.indexOf(storedRoundId)),
           );
           setRoundEntries(match.roundEntries ?? []);
           setLastPlayedTeam(match.lastPlayedTeam ?? null);
@@ -483,6 +526,7 @@ export function AppProvider({ children }: AppProviderProps) {
       teamStyles,
       scores,
       currentRoundId,
+      finishedRounds,
       roundEntries,
       lastPlayedTeam,
     };
@@ -496,6 +540,7 @@ export function AppProvider({ children }: AppProviderProps) {
     teamStyles,
     scores,
     currentRoundId,
+    finishedRounds,
     roundEntries,
     lastPlayedTeam,
   ]);
@@ -508,14 +553,12 @@ export function AppProvider({ children }: AppProviderProps) {
   }, [isMatchLoaded, matchHistory]);
 
   const finishMatch = useCallback(() => {
-    const roundIds = scores
-      .map((row) => row.id)
-      .filter((id) => id !== TOTAL_ROW_ID);
+    const roundIds = ROUND_IDS;
     const teams = scoreColumns.map((name) => {
       const teamScores: Record<string, number> = {};
       roundIds.forEach((roundId) => {
         const row = scores.find((candidate) => candidate.id === roundId);
-        teamScores[roundId] = parseFloat(row?.scores[name] ?? "") || 0;
+        teamScores[roundId] = parseScore(row?.scores[name]);
       });
       return {
         name,
@@ -534,8 +577,10 @@ export function AppProvider({ children }: AppProviderProps) {
       ]);
     }
     setScores(defaultScores);
-    setCurrentRoundId(defaultScores[0].id);
+    setCurrentRoundId(ROUND_IDS[0]);
+    setFinishedRounds([]);
     setRoundEntries([]);
+    setFinishRoundSnapshot(null);
     setLastPlayedTeam(null);
     return hasPoints;
   }, [participantsByTeam, scoreColumns, scores, teamStyles]);
@@ -553,34 +598,77 @@ export function AppProvider({ children }: AppProviderProps) {
   }, [roundEntries]);
 
   const addRoundPoints = useCallback((teamName: string, points: number) => {
+    setFinishRoundSnapshot(null);
     setRoundEntries((prev) => [...prev, { team: teamName, points }]);
   }, []);
 
   const undoRoundPoints = useCallback(() => {
+    setFinishRoundSnapshot(null);
     setRoundEntries((prev) => prev.slice(0, -1));
   }, []);
 
-  // Soma o acumulado ao que já estiver na tabela e passa para a próxima rodada
-  const finishRound = useCallback(() => {
-    if (!currentRoundId) return;
-    setScores((prev) =>
-      prev.map((row) => {
-        if (row.id !== currentRoundId) return row;
-        const nextScores = { ...row.scores };
-        Object.entries(roundPoints).forEach(([team, points]) => {
-          nextScores[team] = String(
-            (parseFloat(nextScores[team] ?? "") || 0) + points,
-          );
-        });
-        return { ...row, scores: nextScores };
-      }),
-    );
-    const roundIds = scores
-      .map((row) => row.id)
-      .filter((id) => id !== TOTAL_ROW_ID);
-    setCurrentRoundId(roundIds[roundIds.indexOf(currentRoundId) + 1] ?? null);
+  const selectRound = useCallback((roundId: string) => {
+    if (!ROUND_IDS.includes(roundId)) return;
+    setFinishRoundSnapshot(null);
     setRoundEntries([]);
-  }, [currentRoundId, roundPoints, scores]);
+    setCurrentRoundId(roundId);
+  }, []);
+
+  const skipRound = useCallback(() => {
+    if (!currentRoundId) return;
+    const nextFinished = finishedRounds.includes(currentRoundId)
+      ? finishedRounds
+      : [...finishedRounds, currentRoundId];
+    setFinishRoundSnapshot(null);
+    setRoundEntries([]);
+    setFinishedRounds(nextFinished);
+    setCurrentRoundId(firstUnfinishedRound(nextFinished));
+  }, [currentRoundId, finishedRounds]);
+
+  // Soma o acumulado ao que já estiver na tabela, marca a rodada como
+  // finalizada e passa para a rodada pedida ou a primeira ainda não finalizada
+  const finishRound = useCallback(
+    (nextRoundId?: string) => {
+      if (!currentRoundId) return null;
+      setFinishRoundSnapshot({
+        scores,
+        currentRoundId,
+        finishedRounds,
+        roundEntries,
+      });
+      setScores(
+        scores.map((row) => {
+          if (row.id !== currentRoundId) return row;
+          const nextScores = { ...row.scores };
+          Object.entries(roundPoints).forEach(([team, points]) => {
+            nextScores[team] = String(parseScore(nextScores[team]) + points);
+          });
+          return { ...row, scores: nextScores };
+        }),
+      );
+      const nextFinished = finishedRounds.includes(currentRoundId)
+        ? finishedRounds
+        : [...finishedRounds, currentRoundId];
+      setFinishedRounds(nextFinished);
+      setCurrentRoundId(
+        nextRoundId && ROUND_IDS.includes(nextRoundId)
+          ? nextRoundId
+          : firstUnfinishedRound(nextFinished),
+      );
+      setRoundEntries([]);
+      return currentRoundId;
+    },
+    [currentRoundId, finishedRounds, roundEntries, roundPoints, scores],
+  );
+
+  const undoFinishRound = useCallback(() => {
+    if (!finishRoundSnapshot) return;
+    setScores(finishRoundSnapshot.scores);
+    setCurrentRoundId(finishRoundSnapshot.currentRoundId);
+    setFinishedRounds(finishRoundSnapshot.finishedRounds);
+    setRoundEntries(finishRoundSnapshot.roundEntries);
+    setFinishRoundSnapshot(null);
+  }, [finishRoundSnapshot]);
 
   const addTeam = useCallback(
     (teamName: string, players: string[]) => {
@@ -602,6 +690,7 @@ export function AppProvider({ children }: AppProviderProps) {
   const removeScoreColumn = useCallback((teamName: string) => {
     const trimmed = teamName.trim();
     if (!trimmed) return;
+    setFinishRoundSnapshot(null);
     setScoreColumns((prev) => prev.filter((col) => col !== trimmed));
     setParticipantsByTeam((prev) => {
       const next = { ...prev };
@@ -632,6 +721,7 @@ export function AppProvider({ children }: AppProviderProps) {
       if (nameError) return nameError;
       if (trimmed === next) return null;
 
+      setFinishRoundSnapshot(null);
       setScoreColumns((prev) =>
         prev.map((column) => (column === trimmed ? next : column)),
       );
@@ -758,12 +848,16 @@ export function AppProvider({ children }: AppProviderProps) {
       setTeamStyle,
       updateScore,
       currentRoundId,
-      setCurrentRoundId,
+      finishedRounds,
+      selectRound,
+      skipRound,
       roundPoints,
       addRoundPoints,
       undoRoundPoints,
       canUndoRoundPoints: roundEntries.length > 0,
       finishRound,
+      undoFinishRound,
+      canUndoFinishRound: finishRoundSnapshot !== null,
       finishMatch,
       matchHistory,
       removeMatchFromHistory,
@@ -803,11 +897,16 @@ export function AppProvider({ children }: AppProviderProps) {
       setTeamStyle,
       updateScore,
       currentRoundId,
+      finishedRounds,
+      selectRound,
+      skipRound,
       roundPoints,
       addRoundPoints,
       undoRoundPoints,
       roundEntries.length,
       finishRound,
+      undoFinishRound,
+      finishRoundSnapshot,
       finishMatch,
       matchHistory,
       removeMatchFromHistory,
